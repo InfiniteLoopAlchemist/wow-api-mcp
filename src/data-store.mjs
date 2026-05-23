@@ -2,6 +2,8 @@ import { join } from 'path';
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import { parseLuaFile, parseEnumFile, parseEventFile, parseCVarFile, findLuaFiles, extractPatchFromFilename } from './parsers/lua-annotations.mjs';
 import { parseFlavorFile, parseDeprecatedFile } from './parsers/ts-data.mjs';
+import { buildOverlay } from './townlong-yak/overlay.mjs';
+import { FLAVORS, FLAVOR_KEYS, listFlavors as listTyFlavors, resolveFlavor } from './townlong-yak/flavors.mjs';
 
 /**
  * Discover the ketho.wow-api extension path.
@@ -70,6 +72,10 @@ export class DataStore {
 		this.deprecatedList = new Set(); // names from deprecated.ts
 		this.flavorMap = {}; // func name -> game versions[]
 		this.extensionVersion = null;
+
+		// Townlong-Yak per-flavor overlay (populated by loadTownlongYak()).
+		this.tyOverlay = null;
+		this.tyFlavors = listTyFlavors();
 	}
 
 	/**
@@ -420,6 +426,203 @@ export class DataStore {
 			enums: Object.keys(this.enums).length,
 			events: Object.keys(this.events).length,
 			cvars: this.cvars.length,
+			townlongYak: this.tyOverlay
+				? Object.fromEntries(
+						FLAVOR_KEYS.map((k) => {
+							const f = this.tyOverlay.flavors[k];
+							return [k, { ok: !!f.meta.ok, files: f.meta.fileCount, functions: f.functions.size, events: f.events.size, tables: f.tables.size }];
+						})
+				  )
+				: null,
 		};
+	}
+
+	/**
+	 * Load the Townlong-Yak per-flavor overlay from the on-disk cache. Safe
+	 * to call multiple times; later calls replace the overlay in place.
+	 */
+	async loadTownlongYak() {
+		this.tyOverlay = await buildOverlay();
+		this._applyOverlayToBaseRecords();
+		return this.tyOverlay;
+	}
+
+	/**
+	 * Annotate the ketho-derived `functions` map with a `flavors` field listing
+	 * every Townlong-Yak flavor that confirms the API exists. Also stamp every
+	 * event with the same per-flavor presence list. This runs after both data
+	 * sources have loaded and replaces any previous overlay annotation.
+	 */
+	_applyOverlayToBaseRecords() {
+		if (!this.tyOverlay) return;
+		for (const [, func] of this.functions) {
+			const matches = [];
+			const short = func.name || null;
+			for (const key of FLAVOR_KEYS) {
+				const fl = this.tyOverlay.flavors[key];
+				if (!fl.meta.ok) continue;
+				let hit = fl.functions.has(func.fullName);
+				if (!hit && short) {
+					const bucket = fl.functionsByName.get(short);
+					if (bucket && bucket.length > 0) hit = true;
+				}
+				if (hit) matches.push(key);
+			}
+			func.flavors = matches;
+		}
+		for (const evtName of Object.keys(this.events)) {
+			const matches = [];
+			for (const key of FLAVOR_KEYS) {
+				const fl = this.tyOverlay.flavors[key];
+				if (!fl.meta.ok) continue;
+				if (fl.events.has(evtName)) matches.push(key);
+			}
+			this.events[evtName].flavors = matches;
+		}
+	}
+
+	/**
+	 * Look up an API symbol in a single Townlong-Yak flavor snapshot. Returns
+	 * a function record or `null` when no match is found. `name` may be the
+	 * full namespaced name (`C_Item.GetItemInfoInstant`) or the short name
+	 * (`GetItemInfoInstant`); short names that match more than one entry
+	 * return the first match (snapshots have no overloads).
+	 */
+	lookupApiInFlavor(name, flavorKey) {
+		if (!this.tyOverlay) return null;
+		const flavor = this.tyOverlay.flavors[flavorKey];
+		if (!flavor || !flavor.meta.ok) return null;
+		if (flavor.functions.has(name)) return flavor.functions.get(name);
+		const candidates = flavor.functionsByName.get(name);
+		if (candidates && candidates.length > 0) return candidates[0];
+		const lower = name.toLowerCase();
+		for (const [key, rec] of flavor.functions) {
+			if (key.toLowerCase() === lower) return rec;
+		}
+		return null;
+	}
+
+	/**
+	 * Search a single Townlong-Yak flavor for any function whose name or
+	 * full name contains the query (case-insensitive). Returns up to 50
+	 * records, ordered by ascending full name.
+	 */
+	searchApiInFlavor(query, flavorKey) {
+		if (!this.tyOverlay) return [];
+		const flavor = this.tyOverlay.flavors[flavorKey];
+		if (!flavor || !flavor.meta.ok) return [];
+		const lower = query.toLowerCase();
+		const out = [];
+		for (const [fullName, rec] of flavor.functions) {
+			if (fullName.toLowerCase().includes(lower) || (rec.description && rec.description.toLowerCase().includes(lower))) {
+				out.push(rec);
+				if (out.length >= 50) break;
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Look up an event in a Townlong-Yak flavor snapshot.
+	 */
+	getEventInFlavor(name, flavorKey) {
+		if (!this.tyOverlay) return null;
+		const flavor = this.tyOverlay.flavors[flavorKey];
+		if (!flavor || !flavor.meta.ok) return null;
+		const upper = name.toUpperCase();
+		if (flavor.events.has(upper)) return flavor.events.get(upper);
+		const matches = [];
+		for (const [evtName, rec] of flavor.events) {
+			if (evtName.includes(upper)) matches.push(rec);
+		}
+		return matches.length > 0 ? matches : null;
+	}
+
+	/**
+	 * Look up an enum / table / structure in a Townlong-Yak flavor.
+	 * The Blizzard docs ship enums as Tables with Type="Enumeration", so a
+	 * single accessor covers both.
+	 */
+	getEnumInFlavor(name, flavorKey) {
+		if (!this.tyOverlay) return null;
+		const flavor = this.tyOverlay.flavors[flavorKey];
+		if (!flavor || !flavor.meta.ok) return null;
+		const candidates = [name, name.replace(/^Enum\./, ''), `Enum.${name}`];
+		for (const c of candidates) {
+			if (flavor.tables.has(c)) return flavor.tables.get(c);
+		}
+		const lower = name.toLowerCase();
+		const matches = [];
+		for (const [tblName, rec] of flavor.tables) {
+			if (tblName.toLowerCase().includes(lower)) matches.push(rec);
+		}
+		return matches.length > 0 ? matches : null;
+	}
+
+	/**
+	 * Resolve all per-flavor variants of a single function name for
+	 * `compare_flavors`. Returns an array of `{ flavorKey, flavor, record }`
+	 * sorted by FLAVOR_KEYS order. Flavors missing the symbol are still
+	 * included with `record = null`.
+	 */
+	compareFlavors(name) {
+		if (!this.tyOverlay) return [];
+		const out = [];
+		for (const key of FLAVOR_KEYS) {
+			const flavor = this.tyOverlay.flavors[key];
+			let record = null;
+			if (flavor && flavor.meta.ok) {
+				record = flavor.functions.get(name) || null;
+				if (!record) {
+					const bucket = flavor.functionsByName.get(name);
+					if (bucket && bucket.length > 0) record = bucket[0];
+				}
+				if (!record) {
+					const lower = name.toLowerCase();
+					for (const [k, rec] of flavor.functions) {
+						if (k.toLowerCase() === lower) { record = rec; break; }
+					}
+				}
+			}
+			out.push({ flavorKey: key, flavor: flavor ? flavor.meta : FLAVORS[key], record });
+		}
+		return out;
+	}
+
+	/**
+	 * Snapshot metadata for every flavor (used by `list_flavors`).
+	 */
+	listFlavorMeta() {
+		const out = [];
+		for (const key of FLAVOR_KEYS) {
+			const base = FLAVORS[key];
+			const overlayFlavor = this.tyOverlay ? this.tyOverlay.flavors[key] : null;
+			const meta = overlayFlavor ? overlayFlavor.meta : null;
+			out.push({
+				key,
+				label: base.label,
+				buildId: base.buildId,
+				version: base.version,
+				date: base.date,
+				notes: base.notes || null,
+				ok: meta ? !!meta.ok : false,
+				fileCount: meta ? meta.fileCount : 0,
+				functions: overlayFlavor ? overlayFlavor.functions.size : 0,
+				events: overlayFlavor ? overlayFlavor.events.size : 0,
+				tables: overlayFlavor ? overlayFlavor.tables.size : 0,
+				error: meta ? meta.error : null,
+				fetchedAt: meta ? meta.fetchedAt : null,
+				retryAfter: meta ? meta.retryAfter : null,
+			});
+		}
+		return out;
+	}
+
+	/**
+	 * Wrapper around the static flavor list helper so callers do not need to
+	 * reach into the townlong-yak module directly.
+	 */
+	resolveFlavorKey(key) {
+		return resolveFlavor(key);
 	}
 }

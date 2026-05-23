@@ -3,11 +3,19 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { DataStore } from './data-store.mjs';
+import { formatOverlayFunction, formatOverlayEvent, formatOverlayTable } from './townlong-yak/overlay.mjs';
+import { FLAVOR_KEYS } from './townlong-yak/flavors.mjs';
 
 // ---- Initialize data store ----
 const store = new DataStore();
 store.load();
+await store.loadTownlongYak();
 const stats = store.getStats();
+
+const FLAVOR_DESCRIPTION =
+	'Optional Townlong-Yak flavor key. One of: ' +
+	FLAVOR_KEYS.join(', ') +
+	'. When set, results are scoped to that flavor\'s Blizzard_APIDocumentationGenerated snapshot; otherwise the merged ketho.wow-api index is used.';
 
 // ---- Format helpers ----
 
@@ -31,6 +39,9 @@ function formatFunction(func) {
 	if (func.wikiUrl) lines.push(`  Wiki: ${func.wikiUrl}`);
 	if (func.gameVersions && func.gameVersions.length > 0) {
 		lines.push(`  Game versions: ${func.gameVersions.join(', ')}`);
+	}
+	if (func.flavors && func.flavors.length > 0) {
+		lines.push(`  Townlong-Yak flavors: ${func.flavors.join(', ')}`);
 	}
 
 	if (func.params.length > 0) {
@@ -65,20 +76,52 @@ function formatFunctionCompact(func) {
 
 // ---- MCP Server ----
 
+const tyOk = stats.townlongYak ? Object.values(stats.townlongYak).filter((v) => v.ok).length : 0;
+const tyTotal = stats.townlongYak ? Object.keys(stats.townlongYak).length : 0;
+const tySummary = tyTotal > 0 ? `, ${tyOk}/${tyTotal} townlong-yak flavors loaded` : '';
+
 const server = new McpServer({
 	name: 'wow-api',
 	version: '1.0.0',
-	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events)`,
+	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events${tySummary})`,
 });
 
 // Tool: lookup_api
 server.tool(
 	'lookup_api',
-	'Look up a WoW API function by name (exact or partial match). Returns full signature, params, returns, deprecation status, replacement, wiki link, game versions.',
+	'Look up a WoW API function by name (exact or partial match). Returns full signature, params, returns, deprecation status, replacement, wiki link, game versions. Optionally scope to a single Townlong-Yak flavor snapshot.',
 	{
 		name: z.string().describe('Function name to look up (e.g. "IsSpellKnown", "C_SpellBook.IsSpellKnown")'),
+		flavor: z.string().optional().describe(FLAVOR_DESCRIPTION),
 	},
-	async ({ name }) => {
+	async ({ name, flavor }) => {
+		if (flavor) {
+			const flavorMeta = store.resolveFlavorKey(flavor);
+			if (!flavorMeta) {
+				return { content: [{ type: 'text', text: `Unknown flavor "${flavor}". Known keys: ${FLAVOR_KEYS.join(', ')}.` }] };
+			}
+			const tyRecord = store.lookupApiInFlavor(name, flavorMeta.key);
+			if (tyRecord) {
+				return {
+					content: [
+						{
+							type: 'text',
+							text: `${formatOverlayFunction(tyRecord)}\n  Flavor: ${flavorMeta.label} (${flavorMeta.version})`,
+						},
+					],
+				};
+			}
+			const fallback = store.lookupApi(name);
+			if (fallback.length === 0) {
+				return { content: [{ type: 'text', text: `No API function found matching "${name}" in flavor "${flavor}" or the merged ketho index.` }] };
+			}
+			const text = [
+				`No Townlong-Yak record for "${name}" in flavor "${flavor}"; falling back to merged ketho.wow-api data.`,
+				...fallback.map(formatFunction),
+			].join('\n\n---\n\n');
+			return { content: [{ type: 'text', text }] };
+		}
+
 		const results = store.lookupApi(name);
 		if (results.length === 0) {
 			return { content: [{ type: 'text', text: `No API function found matching "${name}".` }] };
@@ -92,11 +135,32 @@ server.tool(
 // Tool: search_api
 server.tool(
 	'search_api',
-	'Search WoW API functions by keyword. Searches function names and descriptions. Returns up to 50 results.',
+	'Search WoW API functions by keyword. Searches function names and descriptions. Returns up to 50 results. Optionally scope to a single Townlong-Yak flavor snapshot.',
 	{
 		query: z.string().describe('Search query (e.g. "spell", "unit frame", "achievement")'),
+		flavor: z.string().optional().describe(FLAVOR_DESCRIPTION),
 	},
-	async ({ query }) => {
+	async ({ query, flavor }) => {
+		if (flavor) {
+			const flavorMeta = store.resolveFlavorKey(flavor);
+			if (!flavorMeta) {
+				return { content: [{ type: 'text', text: `Unknown flavor "${flavor}". Known keys: ${FLAVOR_KEYS.join(', ')}.` }] };
+			}
+			const records = store.searchApiInFlavor(query, flavorMeta.key);
+			if (records.length === 0) {
+				return { content: [{ type: 'text', text: `No Townlong-Yak records matched "${query}" in flavor "${flavor}".` }] };
+			}
+			const text = [
+				`Found ${records.length} result(s) for "${query}" in ${flavorMeta.label} (${flavorMeta.version}):\n`,
+				...records.map((r) => {
+					const params = r.params.map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ');
+					const returns = r.returns.map((rt) => `${rt.name || ''}:${rt.type}`).join(', ');
+					return `${r.fullName}(${params}) -> ${returns || 'void'}`;
+				}),
+			].join('\n');
+			return { content: [{ type: 'text', text }] };
+		}
+
 		const results = store.searchApi(query);
 		if (results.length === 0) {
 			return { content: [{ type: 'text', text: `No API functions found matching "${query}".` }] };
@@ -205,11 +269,25 @@ server.tool(
 // Tool: get_enum
 server.tool(
 	'get_enum',
-	'Look up a WoW enum and its values (e.g. "Enum.SpellBookSpellBank"). Supports partial name matching.',
+	'Look up a WoW enum and its values (e.g. "Enum.SpellBookSpellBank"). Supports partial name matching. Optionally scope to a single Townlong-Yak flavor snapshot.',
 	{
 		name: z.string().describe('Enum name (e.g. "Enum.SpellBookSpellBank", "SpellBookSpellBank")'),
+		flavor: z.string().optional().describe(FLAVOR_DESCRIPTION),
 	},
-	async ({ name }) => {
+	async ({ name, flavor }) => {
+		if (flavor) {
+			const flavorMeta = store.resolveFlavorKey(flavor);
+			if (!flavorMeta) {
+				return { content: [{ type: 'text', text: `Unknown flavor "${flavor}". Known keys: ${FLAVOR_KEYS.join(', ')}.` }] };
+			}
+			const tyResult = store.getEnumInFlavor(name, flavorMeta.key);
+			if (!tyResult) {
+				return { content: [{ type: 'text', text: `No Townlong-Yak enum/table matched "${name}" in flavor "${flavor}".` }] };
+			}
+			const recs = Array.isArray(tyResult) ? tyResult : [tyResult];
+			const text = recs.map(formatOverlayTable).join('\n\n---\n\n');
+			return { content: [{ type: 'text', text: `Flavor: ${flavorMeta.label} (${flavorMeta.version})\n\n${text}` }] };
+		}
 		const result = store.getEnum(name);
 		if (!result) {
 			// Try searching
@@ -254,11 +332,25 @@ server.tool(
 // Tool: get_event
 server.tool(
 	'get_event',
-	'Look up a WoW frame event and its payload parameters (e.g. "PLAYER_LOGIN", "ADDON_LOADED"). Supports partial name matching.',
+	'Look up a WoW frame event and its payload parameters (e.g. "PLAYER_LOGIN", "ADDON_LOADED"). Supports partial name matching. Optionally scope to a single Townlong-Yak flavor snapshot.',
 	{
 		name: z.string().describe('Event name (e.g. "PLAYER_LOGIN", "ADDON_LOADED", "SPELL")'),
+		flavor: z.string().optional().describe(FLAVOR_DESCRIPTION),
 	},
-	async ({ name }) => {
+	async ({ name, flavor }) => {
+		if (flavor) {
+			const flavorMeta = store.resolveFlavorKey(flavor);
+			if (!flavorMeta) {
+				return { content: [{ type: 'text', text: `Unknown flavor "${flavor}". Known keys: ${FLAVOR_KEYS.join(', ')}.` }] };
+			}
+			const tyResult = store.getEventInFlavor(name, flavorMeta.key);
+			if (tyResult) {
+				const recs = Array.isArray(tyResult) ? tyResult : [tyResult];
+				const text = recs.map(formatOverlayEvent).join('\n\n---\n\n');
+				return { content: [{ type: 'text', text: `Flavor: ${flavorMeta.label} (${flavorMeta.version})\n\n${text}` }] };
+			}
+			return { content: [{ type: 'text', text: `No Townlong-Yak event matched "${name}" in flavor "${flavor}".` }] };
+		}
 		const result = store.getEvent(name);
 		if (!result) {
 			return { content: [{ type: 'text', text: `No event found matching "${name}".` }] };
@@ -275,6 +367,63 @@ server.tool(
 
 		const payload = result.payload ? `Payload: ${result.payload}` : 'No payload parameters';
 		return { content: [{ type: 'text', text: `Event: ${result.name}\n${payload}` }] };
+	}
+);
+
+// Tool: list_flavors
+server.tool(
+	'list_flavors',
+	'List every WoW flavor for which a Townlong-Yak FrameXML snapshot is configured. Reports the cached build id, version triple, capture date, and whether the snapshot is currently loaded vs falling back to the ketho.wow-api annotations only.',
+	{},
+	async () => {
+		const rows = store.listFlavorMeta();
+		const lines = [];
+		lines.push(`Townlong-Yak FrameXML snapshots configured for ${rows.length} flavor(s):`);
+		lines.push('');
+		for (const row of rows) {
+			const status = row.ok ? 'OK' : 'ketho-fallback';
+			lines.push(`  ${row.key} (${row.label})`);
+			lines.push(`    build: ${row.buildId}  version: ${row.version}  date: ${row.date}  status: ${status}`);
+			if (row.notes) lines.push(`    note: ${row.notes}`);
+			if (row.ok) {
+				lines.push(`    files: ${row.fileCount}  functions: ${row.functions}  events: ${row.events}  tables: ${row.tables}`);
+			} else if (row.error) {
+				const retry = row.retryAfter ? `  retryAfter: ${row.retryAfter}` : '';
+				lines.push(`    error: ${row.error}${retry}`);
+			}
+		}
+		return { content: [{ type: 'text', text: lines.join('\n') }] };
+	}
+);
+
+// Tool: compare_flavors
+server.tool(
+	'compare_flavors',
+	'Compare a single API function across every Townlong-Yak flavor snapshot. Useful for spotting signature drift between Mists Classic and Retail or for confirming a function only exists on retail.',
+	{
+		name: z.string().describe('Function name (e.g. "C_Item.GetItemInfoInstant" or just "GetItemInfoInstant")'),
+	},
+	async ({ name }) => {
+		const rows = store.compareFlavors(name);
+		if (rows.length === 0) {
+			return { content: [{ type: 'text', text: `Townlong-Yak overlay is not loaded; cannot compare flavors.` }] };
+		}
+		const lines = [`Comparison for "${name}" across Townlong-Yak snapshots:\n`];
+		for (const row of rows) {
+			lines.push(`# ${row.flavorKey} - ${row.flavor.label || row.flavor.key} (${row.flavor.version || ''})`);
+			if (!row.record) {
+				if (row.flavor.ok === false && row.flavor.error) {
+					lines.push(`  (snapshot unavailable: ${row.flavor.error})`);
+				} else {
+					lines.push(`  (not present)`);
+				}
+				lines.push('');
+				continue;
+			}
+			lines.push(formatOverlayFunction(row.record));
+			lines.push('');
+		}
+		return { content: [{ type: 'text', text: lines.join('\n') }] };
 	}
 );
 
