@@ -76,10 +76,14 @@ function formatFunctionCompact(func) {
 
 // ---- MCP Server ----
 
+const tyOk = stats.townlongYak ? Object.values(stats.townlongYak).filter((v) => v.ok).length : 0;
+const tyTotal = stats.townlongYak ? Object.keys(stats.townlongYak).length : 0;
+const tySummary = tyTotal > 0 ? `, ${tyOk}/${tyTotal} townlong-yak flavors loaded` : '';
+
 const server = new McpServer({
 	name: 'wow-api',
 	version: '1.0.0',
-	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events)`,
+	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events${tySummary})`,
 });
 
 // Tool: lookup_api
