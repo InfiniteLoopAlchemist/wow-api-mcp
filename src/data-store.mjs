@@ -457,12 +457,16 @@ export class DataStore {
 		if (!this.tyOverlay) return;
 		for (const [, func] of this.functions) {
 			const matches = [];
+			const short = func.name || null;
 			for (const key of FLAVOR_KEYS) {
 				const fl = this.tyOverlay.flavors[key];
 				if (!fl.meta.ok) continue;
-				if (fl.functions.has(func.fullName)) {
-					matches.push(key);
+				let hit = fl.functions.has(func.fullName);
+				if (!hit && short) {
+					const bucket = fl.functionsByName.get(short);
+					if (bucket && bucket.length > 0) hit = true;
 				}
+				if (hit) matches.push(key);
 			}
 			func.flavors = matches;
 		}
