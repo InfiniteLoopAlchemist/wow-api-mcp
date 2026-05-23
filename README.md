@@ -64,13 +64,42 @@ Restart Claude Code (or whichever client you're using) and the tools will be ava
 
 | Tool | Description |
 |---|---|
-| `lookup_api(name)` | Look up a function by exact or partial name |
-| `search_api(query)` | Full-text search across API names and descriptions |
+| `lookup_api(name, flavor?)` | Look up a function by exact or partial name. Pass `flavor` to scope to a single Townlong-Yak snapshot |
+| `search_api(query, flavor?)` | Full-text search across API names and descriptions |
 | `list_deprecated(filter?)` | List deprecated functions with replacements |
 | `get_namespace(name)` | Get all functions in a C_ namespace (or `"list"` for all) |
 | `get_widget_methods(widget_type)` | Get widget class methods (or `"list"` for all) |
-| `get_enum(name)` | Look up enum values |
-| `get_event(name)` | Look up event payload parameters |
+| `get_enum(name, flavor?)` | Look up enum values |
+| `get_event(name, flavor?)` | Look up event payload parameters |
+| `list_flavors()` | List every configured Townlong-Yak flavor with its build id, version, and load state |
+| `compare_flavors(name)` | Diff a single function's signature across every Townlong-Yak snapshot |
+
+### Townlong-Yak flavor keys
+
+The `flavor` parameter accepts one of:
+
+| Key | Label | Live build (as of 2026-05) |
+|---|---|---|
+| `vanilla` | Classic Era / SoD / Hardcore | `1.15.8.65888` |
+| `tbc` | Burning Crusade Classic | `2.5.5.67511` |
+| `wrath` | Wrath of the Lich King Classic | `3.4.5.62256` |
+| `cata` | Cataclysm Classic | `4.4.2.60895` |
+| `mists` | Mists of Pandaria Classic | `5.5.3.67509` |
+| `retail` | Retail (The War Within) | `12.0.7.67669` |
+
+When a flavor is passed, results come from that flavor's `Blizzard_APIDocumentationGenerated/*.lua` snapshot, which is Blizzard's own machine-generated reference. If the flavor's snapshot has not been downloaded yet (see below) the call falls back to the merged ketho.wow-api index with a clear note.
+
+### First-run cache
+
+On startup the server tries to load a per-flavor FrameXML snapshot from `~/.cache/wow-api-mcp/townlong-yak/<buildId>/`. If the cache is empty, downloads need to happen out-of-band, e.g.:
+
+```bash
+node -e "import('./src/townlong-yak/fetcher.mjs').then(m => m.ensureAllBuilds({ gapMs: 16*60*1000 }))"
+```
+
+Townlong-Yak ships each build as a single ZIP at `/framexml/<buildId>/get` (~4-8 MB compressed per Classic build, ~8 MB for retail). Per-IP requests to that endpoint are rate-limited at roughly one request per 15 minutes (HTTP 429 with `Retry-After: 900`), so the fetcher waits 16 minutes between flavors by default. Plan for ~90 minutes to populate all six. Disk usage is roughly 30-40 MB after extraction; only the original ZIPs are stored, individual API doc files are read on demand.
+
+Set `WOW_API_TY_REFRESH=1` to force the next call to redownload every flavor.
 
 ## Usage Examples
 
@@ -111,9 +140,49 @@ IsSpellKnown -> C_SpellBook.IsSpellInSpellBook
 Enum.SpellBookSpellBank:
   Player = 0
   Pet = 1
+
+> list_flavors()
+
+Townlong-Yak FrameXML snapshots configured for 6 flavor(s):
+
+  vanilla (Classic Era / SoD / Hardcore)
+    build: 65888  version: 1.15.8.65888  date: 2026-02-11  status: OK
+    files: 425  functions: 3096  events: 1271  tables: 923
+  tbc (Burning Crusade Classic / Anniversary)
+    build: 67511  version: 2.5.5.67511  date: 2026-04-30  status: OK
+    files: 455  functions: 3477  events: 1398  tables: 1037
+  ...
+
+> lookup_api("C_Item.GetItemInfoInstant", flavor: "mists")
+
+C_Item.GetItemInfoInstant  (townlong-yak: 5.5.3.67509)
+  System: Item
+  Parameters:
+    itemInfo: ItemInfo
+  Returns:
+    itemID: number
+    itemType: cstring
+    itemSubType: cstring
+    ...
+
+> compare_flavors("C_Item.GetItemInfoInstant")
+
+# vanilla - Classic Era (1.15.8.65888)
+C_Item.GetItemInfoInstant ...
+
+# mists - Mists of Pandaria Classic (5.5.3.67509)
+C_Item.GetItemInfoInstant ...
+
+# retail - Retail (12.0.7.67669)
+C_Item.GetItemInfoInstant ...
 ```
 
 ## Data
+
+Two complementary sources are merged at startup:
+
+1. The [ketho.wow-api](https://marketplace.visualstudio.com/items?itemName=ketho.wow-api) VS Code extension provides hand-curated LuaLS annotations with deprecation pointers, wiki links, widget hierarchy, and CVar lists.
+2. [Townlong-Yak's FrameXML mirror](https://www.townlong-yak.com/framexml/) ships Blizzard's own machine-generated `Blizzard_APIDocumentationGenerated/*.lua` reference for every live patch. The MCP downloads one build per flavor (`vanilla`, `tbc`, `wrath`, `cata`, `mists`, `retail`) and overlays it onto the ketho data so per-build signatures can be inspected without leaving the server.
 
 Indexes the full WoW API from the extension's LuaLS annotations:
 
