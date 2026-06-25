@@ -59,6 +59,7 @@ Restart Claude Code (or whichever client you're using) and the tools will be ava
 - **Widget API** — look up methods for any UI widget class (Frame, Button, etc.)
 - **Enum resolution** — get actual values for any WoW enum
 - **Event payloads** — see what parameters each frame event passes
+- **FrameXML source search** - grep Blizzard's real UI source (Lua, XML, TOC) for actual implementation patterns, with optional multi-version support (opt-in, see Configuration)
 
 ## Tools
 
@@ -71,6 +72,7 @@ Restart Claude Code (or whichever client you're using) and the tools will be ava
 | `get_widget_methods(widget_type)` | Get widget class methods (or `"list"` for all) |
 | `get_enum(name)` | Look up enum values |
 | `get_event(name)` | Look up event payload parameters |
+| `search_framexml(query, ...)` | Search Blizzard's real FrameXML/UI source for `file:line` implementation matches (requires `WOW_UI_SOURCE_PATH`) |
 
 ## Usage Examples
 
@@ -212,6 +214,42 @@ If your extension is installed elsewhere, set the `WOW_API_EXT_PATH` environment
   }
 }
 ```
+
+### FrameXML Source Search (`search_framexml`)
+
+The `search_framexml` tool searches Blizzard's real UI source code, not the annotation stubs. It is opt-in: it stays inert until you point it at a `wow-ui-source` checkout via the `WOW_UI_SOURCE_PATH` environment variable.
+
+Clone the source once:
+
+```bash
+git clone --depth 1 https://github.com/Gethe/wow-ui-source.git
+```
+
+Then set the variable (single checkout):
+
+```json
+{
+  "mcpServers": {
+    "wow-api": {
+      "command": "npx",
+      "args": ["wow-api-mcp"],
+      "env": {
+        "WOW_UI_SOURCE_PATH": "/path/to/wow-ui-source"
+      }
+    }
+  }
+}
+```
+
+**Multi-version:** clone several checkouts (e.g. retail and classic) into one parent folder and point `WOW_UI_SOURCE_PATH` at the parent. Each child checkout becomes a `version` label, and results are tagged by version. Pass `version` to `search_framexml` to restrict the search to one.
+
+```
+parent/
+  retail/   (a wow-ui-source checkout)
+  classic/  (another checkout)
+```
+
+Search options: `regex` (default false), `ignore_case` (default true), `file_glob` (e.g. `"*.xml"`), `version`, and `max_results` (default 50). Only `.lua`, `.xml`, and `.toc` files are scanned.
 
 ### Auto-allow Tools (Claude Code)
 

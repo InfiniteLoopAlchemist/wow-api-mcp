@@ -3,11 +3,15 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { DataStore } from './data-store.mjs';
+import { FrameXmlStore } from './framexml-store.mjs';
 
 // ---- Initialize data store ----
 const store = new DataStore();
 store.load();
 const stats = store.getStats();
+
+// ---- Initialize FrameXML source store (optional) ----
+const frameXml = new FrameXmlStore();
 
 // ---- Format helpers ----
 
@@ -68,7 +72,7 @@ function formatFunctionCompact(func) {
 const server = new McpServer({
 	name: 'wow-api',
 	version: '1.0.0',
-	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events)`,
+	description: `WoW API reference server (${stats.totalFunctions} functions, ${stats.deprecatedFunctions} deprecated, ${stats.namespaces} namespaces, ${stats.enums} enums, ${stats.events} events)${frameXml.isAvailable() ? `, FrameXML source search across ${frameXml.listVersions().length} version(s)` : ''}`,
 });
 
 // Tool: lookup_api
@@ -275,6 +279,74 @@ server.tool(
 
 		const payload = result.payload ? `Payload: ${result.payload}` : 'No payload parameters';
 		return { content: [{ type: 'text', text: `Event: ${result.name}\n${payload}` }] };
+	}
+);
+
+// Tool: search_framexml
+server.tool(
+	'search_framexml',
+	"Search Blizzard's real FrameXML/UI source code (Lua, XML, TOC) for actual implementation patterns, not just API signatures. Returns matching file paths, line numbers, and the matched line text. Use this when you need to see how Blizzard actually implements a frame, template, mixin, or behavior. Requires the WOW_UI_SOURCE_PATH env var pointing at a wow-ui-source checkout (or a parent directory of several checkouts for multi-version search).",
+	{
+		query: z.string().describe('Text or pattern to search for (e.g. "UIPanelButtonTemplate", "SetPortraitToTexture", "OnDragStart")'),
+		regex: z.boolean().optional().describe('Treat query as a JavaScript regular expression (default false = literal text)'),
+		ignore_case: z.boolean().optional().describe('Case-insensitive match (default true)'),
+		version: z.string().optional().describe('Restrict to one version label when multiple checkouts are configured (see the version names in a no-result response)'),
+		file_glob: z.string().optional().describe('Only search files whose name matches this glob (e.g. "*.xml", "*Template*.lua")'),
+		max_results: z.number().optional().describe('Maximum number of matching lines to return (default 50)'),
+	},
+	async ({ query, regex, ignore_case, version, file_glob, max_results }) => {
+		if (!frameXml.isAvailable()) {
+			return {
+				content: [
+					{
+						type: 'text',
+						text:
+							'FrameXML search is not configured.\n\n' +
+							'Set the WOW_UI_SOURCE_PATH env var to a wow-ui-source checkout, then restart the MCP client. Example:\n' +
+							'  git clone --depth 1 https://github.com/Gethe/wow-ui-source.git\n' +
+							'  WOW_UI_SOURCE_PATH=/path/to/wow-ui-source\n\n' +
+							'For multi-version search, clone several checkouts into one folder and point the var at that folder.',
+					},
+				],
+			};
+		}
+
+		const out = frameXml.search(query, {
+			regex: regex ?? false,
+			ignoreCase: ignore_case ?? true,
+			version,
+			fileGlob: file_glob,
+			maxResults: max_results ?? 50,
+		});
+
+		if (out.error) {
+			return { content: [{ type: 'text', text: out.error }] };
+		}
+
+		if (out.results.length === 0) {
+			const versions = frameXml.listVersions();
+			const versionNote = versions.length > 1 ? `\nConfigured versions: ${versions.join(', ')}` : '';
+			return { content: [{ type: 'text', text: `No FrameXML matches for "${query}".${versionNote}` }] };
+		}
+
+		const multiVersion = frameXml.listVersions().length > 1;
+		const byFile = new Map();
+		for (const hit of out.results) {
+			const key = multiVersion ? `[${hit.version}] ${hit.file}` : hit.file;
+			if (!byFile.has(key)) byFile.set(key, []);
+			byFile.get(key).push(hit);
+		}
+
+		const lines = [`Found ${out.results.length} match(es) for "${query}" across ${byFile.size} file(s):\n`];
+		for (const [key, hits] of byFile) {
+			lines.push(key);
+			for (const hit of hits) {
+				lines.push(`  ${hit.line}: ${hit.text}`);
+			}
+			lines.push('');
+		}
+
+		return { content: [{ type: 'text', text: lines.join('\n').trimEnd() }] };
 	}
 );
 
